@@ -35,21 +35,37 @@ Do these once, in this order.
    match `repository.url` in `package.json`, or npm refuses the provenance.
 2. **npm org.** On npmjs.com, create the free org `satsio`, so the `@satsio`
    scope is ours. Add the people who may manage the package, all with 2FA on.
-3. **First publish, by hand.** npm can only add a trusted publisher to a
-   package that already exists. From a clean checkout of `main`:
+3. **Placeholder publish, by hand.** npm can only add a trusted publisher to a
+   package that already exists, so publish a pre-release to create it. From a
+   clean checkout of `main`:
 
    ```bash
-   npm ci && npm test
-   npm publish            # 0.1.0; asks for your 2FA code
-   git tag v0.1.0 && git push origin v0.1.0
+   npm login
+   npm ci
+   npm test
+   npm version 0.1.0-rc.0 --no-git-tag-version
+   npm publish --tag next      # asks for 2FA
+   git restore package.json package-lock.json
    ```
 
-   The tag push also starts `release.yml`. Its publish step fails, because
-   0.1.0 is already on npm, and so no GitHub release is made. Create that
-   one by hand: `gh release create v0.1.0 --generate-notes`.
-4. **Trusted publisher.** On npmjs.com, open the package's settings, then
-   *Trusted publishing*, then *GitHub Actions*: organization `Satsio-org`,
-   repository `sdk-node`, workflow file `release.yml`, environment left empty.
+4. **Trusted publisher.** Do this only when you are ready to release: npm drops
+   a new trusted publisher that has no successful publish within 2 days.
+
+   ```bash
+   npx npm@11 trust github @satsio/sdk --file release.yml --repo Satsio-org/sdk-node --allow-publish
+   ```
+
+   Or on npmjs.com, in the package's settings under *Trusted publishing*, pick
+   *GitHub Actions*: organization `Satsio-org`, repository `sdk-node`, workflow
+   `release.yml`, environment empty. Under *Allowed actions*, tick
+   `npm publish`. It is off by default, and the workflow fails without it.
+
+   Then release 0.1.0 through the workflow:
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
 5. **Lock it down.** In the same settings, under *Publishing access*, choose
    "Require two-factor authentication and disallow tokens". From now on
    only the workflow can publish.
