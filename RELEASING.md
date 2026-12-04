@@ -1,12 +1,14 @@
 # Releasing `@satsio/sdk`
 
 Releases go to npmjs from GitHub Actions. You push a version tag, and
-[`release.yml`](.github/workflows/release.yml) tests, builds and publishes it,
-then creates a GitHub release with notes made from the merged pull requests.
+[`release.yml`](.github/workflows/release.yml) tests and builds it,
+stages it on npm, and drafts a GitHub release with notes made from the merged
+pull requests. A maintainer then approves the version on npmjs.com with 2FA.
+Until then, nobody can install it.
 
 No npm token is stored anywhere. The workflow signs in to npm with
 **trusted publishing**: npm checks that the request comes from this repo's
-`release.yml`, and nothing else can publish. Each version also gets a
+`release.yml`. Each version also gets a
 **provenance** statement on npmjs, which shows users which commit and workflow
 built it.
 
@@ -48,17 +50,19 @@ Do these once, in this order.
    git restore package.json package-lock.json
    ```
 
+   If npm stages the version, approve it as in [Each release](#each-release).
+
 4. **Trusted publisher.** Do this only when you are ready to release: npm drops
    a new trusted publisher that has no successful publish within 2 days.
 
    ```bash
-   npx npm@11 trust github @satsio/sdk --file release.yml --repo Satsio-org/sdk-node --allow-publish
+   npx npm@11 trust github @satsio/sdk --file release.yml --repo Satsio-org/sdk-node --allow-stage-publish
    ```
 
    Or on npmjs.com, in the package's settings under *Trusted publishing*, pick
    *GitHub Actions*: organization `Satsio-org`, repository `sdk-node`, workflow
-   `release.yml`, environment empty. Under *Allowed actions*, tick
-   `npm publish`. It is off by default, and the workflow fails without it.
+   `release.yml`, environment empty. Leave *Allow npm publish* and
+   *Allow npm dist-tag* unticked: the workflow only stages versions.
 
    Then release 0.1.0 through the workflow:
 
@@ -66,11 +70,14 @@ Do these once, in this order.
    git tag v0.1.0
    git push origin v0.1.0
    ```
+
+   Approve it as in [Each release](#each-release), within the same 2 days.
+
 5. **Lock it down.** In the same settings, under *Publishing access*, choose
    "Require two-factor authentication and disallow tokens". From now on
-   only the workflow can publish.
+   every release needs a person with 2FA.
 6. **Protect tags.** In the GitHub repo settings, add a tag ruleset for `v*`
-   so that only maintainers can create these tags. A pushed tag is a release.
+   so that only maintainers can create these tags. A pushed tag starts a release.
 
 ## Each release
 
@@ -85,8 +92,12 @@ Do these once, in this order.
    git push --follow-tags
    ```
 
-4. Watch the *Release* run in GitHub Actions. When it is green, the version
-   is on npmjs and on the repo's Releases page.
+4. Watch the *Release* run in GitHub Actions. When it is green, the version is
+   staged, not yet public.
+5. On npmjs.com, open your account settings, then *Staged Packages*. Check the
+   version and tag, then approve it with 2FA. *Approve* stays disabled while npm
+   validates the package; refresh the page to update it.
+6. On the repo's Releases page, publish the draft release.
 
 If the tag does not match the `version` in `package.json`, the workflow stops
 before publishing. So always bump the version with `npm version`; don't
@@ -103,8 +114,8 @@ and breaks anyone who already installed that version, so avoid it.
 3. If the bad version is still `latest`, move the tag back while the fix is
    on its way: `npm dist-tag add @satsio/sdk@0.1.3 latest`.
 
-If the *Publish to npm* step passed but *GitHub release* failed, don't rerun
-the job, because the publish would now fail. Create the release by hand with
+If the *Stage on npm* step passed but *Draft GitHub release* failed, don't rerun
+the job, because the version is already staged. Create the release by hand with
 `gh release create vX.Y.Z --generate-notes`.
 
 ## Before the first public release
