@@ -1,6 +1,6 @@
 {
   "name": "@satsio/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Client for the Satsio external trading API",
   "license": "MIT",
   "repository": {
