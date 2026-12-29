@@ -5,9 +5,16 @@ export const ErrorCode = {
   TIMESTAMP_INVALID: 3203, // X-TIMESTAMP missing or outside the recv window
   IP_NOT_ALLOWED: 3204,
   PERMISSION_DENIED: 3205,
-  DUPLICATE_WITHDRAW_ID: 5006, // client_withdraw_id already used
-  WITHDRAW_FEE_CHANGED: 6103, // expected_fee is stale; estimate again
-  STREAM_SYMBOL_INVALID: 1505,
+  RATE_LIMITED: 1003, // or too many open streams; wait retryAfterMs
+  PARAM_INVALID: 1505, // a parameter or the body is missing or not valid
+  ORDER_NOT_FOUND: 2002, // no such order on this account
+  ROUTE_NOT_FOUND: 2008,
+  MARKET_NOT_FOUND: 2212, // symbol is not a listed market; streamOrders gives PARAM_INVALID instead
+  RATE_LIMIT_UNAVAILABLE: 3106, // the server could not check the rate limit; try again later
+  WITHDRAW_DAILY_LIMIT: 5001,
+  WITHDRAW_CHECK_UNAVAILABLE: 5002, // the server could not check the daily limit; try again, the ID is unused
+  DUPLICATE_WITHDRAW_ID: 5006, // client_withdraw_id used in the last 24 hours
+  WITHDRAW_FEE_CHANGED: 6103, // expected_fee is stale; estimate again and use a new client_withdraw_id
 } as const;
 
 /** Any error the SDK throws: bad input, network failure, or a reply it cannot read. */
@@ -36,8 +43,7 @@ export class APIError extends SatsioError {
       if (v && typeof v === "object") p = v;
     } catch {}
     const code = Number(p.error_code) || 0;
-    // GET /klines errors look like {"s":"error","errmsg":"..."}.
-    let msg = String(p.message || p.errmsg || "");
+    let msg = String(p.message || "");
     if (!msg && !code) msg = body.trim(); // not our JSON, e.g. a gateway error page
     const requestId = typeof p.request_id === "string" ? p.request_id : "";
     let s = `satsio: http ${status}`;
@@ -55,12 +61,16 @@ export class APIError extends SatsioError {
   }
 }
 
-/** Whether err is a 429. Wait err.retryAfterMs before retrying. */
+/** Whether err is a 429: a rate limit, or too many open streams. Wait err.retryAfterMs before retrying. */
 export function isRateLimited(err: unknown): err is APIError {
   return err instanceof APIError && err.status === 429;
 }
 
-/** Whether a withdrawal was refused because its client_withdraw_id was already used, so the first one went through. */
+/**
+ * Whether a withdrawal was refused because its client_withdraw_id was used in
+ * the last 24 hours. The earlier request may still have been refused or have
+ * failed: check withdrawHistory().
+ */
 export function isDuplicateWithdraw(err: unknown): err is APIError {
   return err instanceof APIError && err.code === ErrorCode.DUPLICATE_WITHDRAW_ID;
 }

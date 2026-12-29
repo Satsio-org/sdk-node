@@ -8,11 +8,10 @@
 export type Money = string;
 
 /**
- * A Money the API may leave out: "" or null when there is no value yet, e.g.
- * the last price of a market that has not traded. Both are falsy, so
- * `if (m.last_price)` checks for a value.
+ * A Money that is null when there is no value, e.g. the last price of a
+ * market that has not traded.
  */
-export type MaybeMoney = string | null;
+export type MaybeMoney = Money | null;
 
 /** Money you pass in: a decimal string, a bigint, or a decimal object such as decimal.js, big.js or bignumber.js. Not a JS number. */
 export type MoneyInput = string | bigint | (object & { toFixed(): string }); // object: a number has toFixed too
@@ -22,9 +21,12 @@ export type TimeInput = Date | number;
 
 /** Order or trade side. Replies are upper-cased by the SDK. */
 export type Side = "BUY" | "SELL";
-/** Stop types only appear on orders placed on the website. */
-export type OrderType = "LIMIT" | "MARKET" | "STOP-LIMIT" | "STOP-MARKET";
-export type OrderStatus = "NEW" | "PARTIALLY_FILLED" | "PENDING_CANCEL" | "FILLED" | "CANCELED";
+export type OrderType = "LIMIT" | "MARKET";
+export type OrderStatus = "NEW" | "PARTIALLY_FILLED" | "FILLED" | "CANCELED";
+export type DepositStatus = "PENDING" | "CONFIRMED";
+export type WithdrawalStatus = "PENDING" | "SUCCESSFUL" | "FAILED";
+/** The funding wallet holds deposits and withdrawals; the spot wallet is for trading. */
+export type AccountType = "FUNDING" | "SPOT";
 
 /** A trading pair and its order rules. */
 export interface Market {
@@ -46,14 +48,14 @@ export interface Market {
   quote_volume_24h: MaybeMoney;
 }
 
-/** A market's 24-hour (and 7-day) statistics. Price and volume fields are empty until the market has traded. */
+/** A market's 24-hour (and 7-day) statistics. Price and volume fields are null until the market has traded. */
 export interface Ticker {
   symbol: string;
   base: string;
   quote: string;
   last_price: MaybeMoney;
   last_amount: MaybeMoney;
-  last_side: Side | ""; // taker side of the last trade; "" if none
+  last_side: Side | null; // taker side of the last trade; null if none
   change_24h: MaybeMoney; // percent
   high_24h: MaybeMoney;
   low_24h: MaybeMoney;
@@ -74,13 +76,15 @@ export interface PriceLevel {
 /** A depth snapshot. Asks are lowest first, bids highest first. */
 export interface OrderBook {
   symbol: string;
-  sequence?: number; // not set on depth stream events
+  /** Grows as the book changes. On a stream, compare it only within one connection: it can be lower after a reconnect. */
+  sequence: number;
   asks: PriceLevel[];
   bids: PriceLevel[];
 }
 
 /** A trade in a market. */
 export interface PublicTrade {
+  trade_id: number;
   price: Money;
   amount: Money;
   quote_amount: Money;
@@ -102,7 +106,7 @@ export interface Kline {
 /** One asset's balance in the funding wallet (deposits and withdrawals) and the spot wallet (trading). */
 export interface Balance {
   asset: string; // ticker, e.g. BTC
-  asset_id: string; // UUID; pass it to estimateWithdraw and withdraw
+  asset_id: string; // UUID; requests take the ticker, not this
   balance_precision: number;
   funding_wallet: { balance: Money };
   spot_wallet: {
@@ -110,6 +114,12 @@ export interface Balance {
     frozen: Money; // locked in open orders
     total: Money;
   };
+}
+
+/** A balance from balances(accountType): the wallet that was not asked for is null. */
+export interface WalletBalance extends Omit<Balance, "funding_wallet" | "spot_wallet"> {
+  funding_wallet: Balance["funding_wallet"] | null;
+  spot_wallet: Balance["spot_wallet"] | null;
 }
 
 /** The caller's fee rate in one market. Rates are fractions: "0.00099" means 0.099%. A negative rate is a rebate. */
@@ -127,24 +137,20 @@ export interface RateLimit {
   used: number;
 }
 
-/**
- * One of the caller's orders. Which fields are set depends on the call:
- * created_at is missing in cancelOrder's reply and in stream events, price is
- * empty for a market order, and post_only is only set in placeOrder's reply.
- */
+/** One of the caller's orders, the same in every reply and stream event. */
 export interface Order {
   order_id: number;
   symbol: string;
   side: Side;
-  type?: OrderType; // missing on a stream event if the engine did not send it
+  type: OrderType;
   status: OrderStatus;
   amount: MaybeMoney;
   filled_amount: Money;
   price: MaybeMoney;
-  /** In the quote asset: price × amount, or for a market order what it has spent. In streamOrders events, the quote amount filled so far. */
-  total: MaybeMoney;
-  post_only?: boolean;
-  created_at?: string; // RFC 3339
+  quote_amount: MaybeMoney; // price × amount; null for a market order
+  filled_quote_amount: Money; // the quote amount filled so far, before fees
+  post_only: boolean;
+  created_at: string; // RFC 3339
 }
 
 /** One of the caller's fills. */
@@ -154,10 +160,10 @@ export interface Trade {
   symbol: string;
   side: Side;
   price: Money;
-  filled_amount: Money;
-  total: Money; // quote asset, before fee
+  amount: Money;
+  quote_amount: Money; // price × amount, before the fee
   fee: Money; // quote asset
-  total_after_fee: Money; // buy: total + fee; sell: total − fee
+  quote_amount_after_fee: Money; // buy: quote_amount + fee; sell: quote_amount − fee
   created_at: string; // RFC 3339
 }
 
@@ -170,10 +176,13 @@ export interface Page<T> {
   total_pages: number;
 }
 
-/** The caller's address for deposits on one network. */
+/** The caller's address for deposits of one asset on one network. */
 export interface DepositAddress {
-  address: string;
+  asset: string;
   network: string;
+  address: string;
+  /** Send it with the deposit. null when the network needs none. */
+  memo: string | null;
 }
 
 /** One incoming transfer. Nullable fields are null until known. */
@@ -185,15 +194,15 @@ export interface Deposit {
   from_address: string | null;
   to_address: string | null;
   tx_hash: string | null;
-  status: string; // upper case
+  status: DepositStatus;
   amount: Money;
-  created_at: string; // as the blockchain service sends it
+  created_at: string; // RFC 3339
   explorer_url: string | null;
 }
 
 /** One outgoing transfer. */
 export interface Withdrawal {
-  id: string; // the trackId withdraw returned
+  id: string; // WithdrawResult.id
   asset: string;
   network: string;
   to_address: string;
@@ -201,10 +210,9 @@ export interface Withdrawal {
   fee: Money;
   net_amount: Money; // what the address receives
   tx_hash: string | null;
-  status: string; // upper case
+  status: WithdrawalStatus;
   memo: string | null;
-  error: string | null;
-  created_at: string;
+  created_at: string; // RFC 3339
   explorer_url: string | null;
 }
 
@@ -219,17 +227,21 @@ export interface WithdrawEstimate {
 
 /** The new withdrawal's ID and first status. */
 export interface WithdrawResult {
-  trackId: string; // Withdrawal.id in withdrawHistory
+  id: string; // Withdrawal.id in withdrawHistory
   status: string;
 }
 
-/** A change to one asset's spot balance. */
-export interface BalanceUpdate {
+/** One asset's spot balance, as streamBalances sends it. */
+export interface SpotBalance {
   asset: string; // ticker, e.g. BTC
-  available: Money;
-  frozen: Money;
-  total: Money;
+  spot_wallet: Balance["spot_wallet"];
 }
+
+/**
+ * A streamOrders or streamBalances event. A snapshot is the current state and
+ * replaces everything you have; an update is the new value of one item.
+ */
+export type StreamEvent<T> = { event: "snapshot"; data: T[] } | { event: "update"; data: T };
 
 // ---- requests ----
 
@@ -237,7 +249,7 @@ export interface BalanceUpdate {
 export interface PlaceOrderRequest {
   symbol: string;
   side: Side;
-  type: "LIMIT" | "MARKET";
+  type: OrderType;
   /** In the base asset, e.g. BTC; with by_total, in the quote asset. */
   amount: MoneyInput;
   /** Required for LIMIT, ignored for MARKET. */
@@ -247,16 +259,21 @@ export interface PlaceOrderRequest {
   by_total?: boolean;
 }
 
-/** Narrows openOrders and orderHistory. */
+/** Narrows orderHistory. */
 export interface OrderFilter {
   symbol?: string;
   side?: Side;
   type?: OrderType;
-  status?: OrderStatus; // orderHistory only
-  from?: TimeInput; // second precision; from alone means the 24 h after it
+  status?: OrderStatus | "open" | "closed";
+  from?: TimeInput; // second precision; from alone is open-ended
   to?: TimeInput;
   page?: number; // 1-based
-  limit?: number; // 1 to 100; default is the server's
+  limit?: number; // 1 to 100; default 50
+}
+
+/** Narrows openOrders. */
+export interface OpenOrderFilter extends Omit<OrderFilter, "status"> {
+  status?: "open" | "NEW" | "PARTIALLY_FILLED"; // default "open", which is both
 }
 
 /** Narrows myTrades. */
@@ -264,34 +281,34 @@ export interface TradeFilter {
   symbol?: string;
   side?: Side;
   order_id?: number;
-  from?: TimeInput; // from alone means the 24 h after it
+  from?: TimeInput; // second precision; from alone is open-ended
   to?: TimeInput;
   page?: number;
-  limit?: number; // 1 to 100; default 100
+  limit?: number; // 1 to 100; default 50
 }
 
-/** Narrows depositHistory and withdrawHistory. */
-export interface WalletFilter {
+/** Narrows depositHistory (S is DepositStatus) and withdrawHistory (S is WithdrawalStatus). */
+export interface WalletFilter<S extends string = string> {
   asset?: string;
   network?: string; // withdrawHistory only
-  status?: string;
+  status?: S;
   from?: TimeInput;
   to?: TimeInput;
   page?: number;
-  limit?: number; // 1 to 100; default 10
+  limit?: number; // 1 to 100; default 50
 }
 
 export interface KlinesParams {
   symbol: string;
-  /** Minutes "1", "5", "15", "30", "60", "240", "720", or "1D", "2D", "3D", "1W", "1M". The server reads anything else as "1". */
+  /** Minutes "1", "5", "15", "30", "60", "240", "720", or "D", "1D", "1W". "1M" is accepted but has no candles. Anything else is a 400. */
   resolution: string;
   from: TimeInput; // must be before to; second precision
   to: TimeInput;
-  countback?: number; // at most this many candles, newest last
+  limit?: number; // keep only the last limit candles of the range
 }
 
 export interface WithdrawEstimateRequest {
-  asset_id: string; // the asset's UUID, as in Balance.asset_id
+  asset: string; // ticker, e.g. USDT
   network: string;
   amount: MoneyInput;
   to_address?: string;
@@ -299,7 +316,7 @@ export interface WithdrawEstimateRequest {
 
 /** Sends funds out. Needs a key with the withdraw permission and an IP allowlist. */
 export interface WithdrawRequest {
-  asset_id: string; // the asset's UUID, as in Balance.asset_id
+  asset: string; // ticker, e.g. USDT
   network: string;
   to_address: string;
   amount: MoneyInput;
@@ -311,10 +328,13 @@ export interface WithdrawRequest {
   expected_fee: MoneyInput;
   memo?: string; // for networks that need one
   /**
-   * Your own ID, 1 to 64 characters. The same ID within 24 hours is refused
-   * (isDuplicateWithdraw), so a resent request cannot pay out twice. Reuse it
-   * only when retrying after no reply (a timeout); any refusal from the server
-   * needs a new ID.
+   * Your own ID, 1 to 64 characters. Once a request passes validation, the
+   * account checks and the daily limit, its ID is used for 24 hours, even if
+   * the withdrawal is then refused or fails, and sending it again is refused
+   * (isDuplicateWithdraw). A request refused before that leaves the ID unused.
+   *
+   * After a timeout, check withdrawHistory() first. Resend only with the same
+   * ID: a new one can pay out twice.
    */
   client_withdraw_id: string;
 }
