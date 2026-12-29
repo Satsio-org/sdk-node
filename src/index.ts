@@ -4,15 +4,17 @@
 import { createHmac } from "node:crypto";
 import { APIError, SatsioError } from "./errors.ts";
 import type {
+  AccountType,
   Balance,
-  BalanceUpdate,
   Deposit,
   DepositAddress,
+  DepositStatus,
   FeeRate,
   Kline,
   KlinesParams,
   Market,
   MoneyInput,
+  OpenOrderFilter,
   Order,
   OrderBook,
   OrderFilter,
@@ -20,12 +22,16 @@ import type {
   PlaceOrderRequest,
   PublicTrade,
   RateLimit,
+  SpotBalance,
+  StreamEvent,
   Ticker,
   TimeInput,
   Trade,
   TradeFilter,
+  WalletBalance,
   WalletFilter,
   Withdrawal,
+  WithdrawalStatus,
   WithdrawEstimate,
   WithdrawEstimateRequest,
   WithdrawRequest,
@@ -133,22 +139,22 @@ export class Client {
 
   /** All trading pairs, including disabled ones (is_active false). */
   async markets(): Promise<Market[]> {
-    return this.#do("GET", "/markets");
+    return this.#list("/markets");
   }
 
-  /** One trading pair. Unlike markets(), the server leaves its price and volume fields empty; use ticker() for those. */
+  /** One trading pair. Unlike in markets(), its 24h values are always null; use ticker() for those. */
   async market(symbol: string): Promise<Market> {
     return this.#do("GET", "/markets/" + encodeURIComponent(needSymbol(symbol)));
   }
 
   /** One market's ticker. */
   async ticker(symbol: string): Promise<Ticker> {
-    return (await this.#do("GET", "/ticker", { symbol: needSymbol(symbol) })).data;
+    return this.#do("GET", "/ticker", { symbol: needSymbol(symbol) });
   }
 
-  /** The ticker of every listed market, keyed by symbol. */
-  async tickers(): Promise<Record<string, Ticker>> {
-    return (await this.#do("GET", "/ticker")).data;
+  /** The ticker of every listed market, sorted by symbol. */
+  async tickers(): Promise<Ticker[]> {
+    return this.#list("/ticker");
   }
 
   /** An order book snapshot with up to limit levels per side (1 to 500). 0 uses the server default, 50. */
@@ -158,41 +164,41 @@ export class Client {
 
   /** The latest trades in a market. */
   async recentTrades(symbol: string): Promise<PublicTrade[]> {
-    return (await this.#do("GET", "/trades/recent/" + encodeURIComponent(needSymbol(symbol)))).data;
+    return this.#list("/trades/recent/" + encodeURIComponent(needSymbol(symbol)));
   }
 
   /** Candles, oldest first. No candles in the range gives []. */
   async klines(p: KlinesParams): Promise<Kline[]> {
-    const q = {
+    const rows = await this.#list<any>("/klines", {
       symbol: needSymbol(p.symbol),
       resolution: p.resolution,
       from: unix(p.from),
       to: unix(p.to),
-      countback: p.countback && p.countback > 0 ? String(p.countback) : undefined,
-    };
-    // TradingView's format: one array per field.
-    const v = await this.#do("GET", "/klines", q);
-    if (v.s === "no_data") return [];
-    const t: number[] = v.t ?? [];
-    const cols = ["o", "h", "l", "c", "v"].map((k) => v[k] ?? []);
-    if (v.s !== "ok" || cols.some((c) => c.length !== t.length)) {
-      throw new SatsioError(`satsio: bad klines response (s=${JSON.stringify(v.s)}, ${t.length} times)`);
-    }
-    const [o, h, l, c, vol] = cols.map((col) => col.map(String));
-    return t.map((sec, i) => ({ time: new Date(sec * 1000), open: o[i], high: h[i], low: l[i], close: c[i], volume: vol[i] }));
+      limit: p.limit && p.limit > 0 ? String(p.limit) : undefined,
+    });
+    // String(): a whole number sent as a JSON number is parsed as a number.
+    return rows.map((k) => ({
+      time: new Date(k.time * 1000),
+      open: String(k.open),
+      high: String(k.high),
+      low: String(k.low),
+      close: String(k.close),
+      volume: String(k.volume),
+    }));
   }
 
   // ---- account (read) ----
 
-  /** Every asset the account holds in either wallet. */
-  async balances(): Promise<Balance[]> {
-    return (await this.#do("GET", "/account/balances", undefined, undefined, true)).data;
+  /** The account's balances. With accountType, only that wallet's: the other one is null in each balance. */
+  async balances(): Promise<Balance[]>;
+  async balances(accountType?: AccountType): Promise<WalletBalance[]>;
+  async balances(accountType?: AccountType): Promise<WalletBalance[]> {
+    return this.#list("/account/balances", { account_type: accountType }, true);
   }
 
-  /** One asset's balance, e.g. "BTC". An asset the account does not hold gives an APIError; balances() lists every asset it holds. */
+  /** One asset's balance, e.g. "BTC". An unknown asset gives a 404 APIError. */
   async balance(asset: string): Promise<Balance> {
-    if (!asset) throw new SatsioError("satsio: asset is required, e.g. BTC");
-    return (await this.#do("GET", "/account/balances/" + encodeURIComponent(asset), undefined, undefined, true)).data;
+    return this.#do("GET", "/account/balances/" + encodeURIComponent(needAsset(asset)), undefined, undefined, true);
   }
 
   /** The caller's fee rates for symbol, or for every market. */
@@ -225,7 +231,7 @@ export class Client {
     return this.#do("POST", "/orders", undefined, body, true);
   }
 
-  /** Cancel one order. The engine finds orders by market and ID, so symbol is required. */
+  /** Cancel one order; returns it as CANCELED. The engine finds orders by market and ID, so symbol is required. */
   async cancelOrder(symbol: string, orderId: number): Promise<Order> {
     const q = { symbol: needSymbol(symbol) };
     return this.#do("DELETE", "/orders/" + needId(orderId), q, undefined, true);
@@ -242,28 +248,24 @@ export class Client {
     return (await this.#do("DELETE", "/orders/all", undefined, undefined, true)).orders_cancelled ?? 0;
   }
 
-  /**
-   * One order by ID. An open order is always found. A closed one may give a
-   * 404 APIError: to look up filled and cancelled orders, use orderHistory().
-   */
+  /** One order by ID, open or closed. If the account has no such order: an APIError with ErrorCode.ORDER_NOT_FOUND. */
   async order(symbol: string, orderId: number): Promise<Order> {
     const q = { symbol: needSymbol(symbol) };
     return this.#do("GET", "/orders/" + needId(orderId), q, undefined, true);
   }
 
   /** Open orders. */
-  async openOrders(f: OrderFilter = {}): Promise<Page<Order>> {
+  async openOrders(f: OpenOrderFilter = {}): Promise<Page<Order>> {
     return this.#page("/orders/open", orderQuery(f));
   }
 
-  /** The caller's orders, open and closed, newest first. Set f.status to narrow it, e.g. "FILLED" or "CANCELED". */
+  /** The caller's orders, open and closed, newest first. Set f.status to narrow it, e.g. "closed" or "FILLED". */
   async orderHistory(f: OrderFilter = {}): Promise<Page<Order>> {
     return this.#page("/orders/history", orderQuery(f));
   }
 
   /** The caller's fills. */
   async myTrades(f: TradeFilter = {}): Promise<Page<Trade>> {
-    // This route takes RFC 3339 times, not Unix seconds.
     return this.#page("/trades/my", {
       symbol: f.symbol,
       side: f.side,
@@ -276,35 +278,40 @@ export class Client {
 
   // ---- wallet ----
 
-  /** The caller's deposit address on a network. */
-  async depositAddress(network: string): Promise<DepositAddress> {
+  /** The caller's address for deposits of asset (a ticker, e.g. "USDT") on network. If its memo is not null, deposits must carry it. */
+  async depositAddress(asset: string, network: string): Promise<DepositAddress> {
+    needAsset(asset);
     if (!network) throw new SatsioError("satsio: network is required");
-    return this.#do("GET", "/deposit/address/" + encodeURIComponent(network), undefined, undefined, true);
+    return this.#do("GET", "/deposit/address", { asset, network }, undefined, true);
   }
 
   /** Deposits, newest first. */
-  async depositHistory(f: WalletFilter = {}): Promise<Page<Deposit>> {
+  async depositHistory(f: WalletFilter<DepositStatus> = {}): Promise<Page<Deposit>> {
     return this.#page("/deposit/history", walletQuery(f));
   }
 
   /** Withdrawals, newest first. */
-  async withdrawHistory(f: WalletFilter = {}): Promise<Page<Withdrawal>> {
+  async withdrawHistory(f: WalletFilter<WithdrawalStatus> = {}): Promise<Page<Withdrawal>> {
     return this.#page("/withdraw/history", walletQuery(f));
   }
 
   /** The current fee for a withdrawal. */
   async estimateWithdraw(r: WithdrawEstimateRequest): Promise<WithdrawEstimate> {
-    const body: Record<string, unknown> = { asset_id: r.asset_id, network: r.network, amount: money(r.amount) };
+    const body: Record<string, unknown> = { asset: needAsset(r.asset), network: r.network, amount: money(r.amount) };
     if (r.to_address) body.to_address = r.to_address;
     return this.#do("POST", "/withdraw/estimate", undefined, body, true);
   }
 
-  /** Send funds to an address. Unlike placeOrder it is safe to resend with the same client_withdraw_id: a duplicate is refused, never paid twice. */
+  /**
+   * Send funds to an address. After a timeout, check withdrawHistory() before
+   * resending, and resend only with the same client_withdraw_id: the server
+   * refuses a duplicate, but a new ID can pay out twice.
+   */
   async withdraw(r: WithdrawRequest): Promise<WithdrawResult> {
     const id = r.client_withdraw_id ?? "";
     if (id.length < 1 || id.length > 64) throw new SatsioError("satsio: client_withdraw_id must be 1 to 64 characters");
     const body: Record<string, unknown> = {
-      asset_id: r.asset_id,
+      asset: needAsset(r.asset),
       network: r.network,
       to_address: r.to_address,
       amount: money(r.amount),
@@ -318,22 +325,24 @@ export class Client {
   // ---- streams ----
 
   /**
-   * Updates to the caller's orders in one market: new, filled, partly filled
-   * and cancelled. Each event is an Order without created_at and post_only;
-   * type is missing if the server did not send it. In events, total is the
-   * quote amount filled so far, not the order's value as in REST replies.
+   * The caller's orders in one market, or in every market without symbol.
+   * First a snapshot of the open orders, then an update with the whole order
+   * each time one is placed, filled or closed. Keep them by order_id: FILLED
+   * and CANCELED mean the order is closed.
    */
-  async streamOrders(symbol: string, opts: StreamOptions = {}): Promise<Stream<Order>> {
-    return this.#stream(BASE_PATH + "/stream/orders", { symbol: needSymbol(symbol) }, "order", true, opts);
+  async streamOrders(symbol?: string, opts: StreamOptions = {}): Promise<Stream<StreamEvent<Order>>> {
+    // "" is refused, not read as every market: it is more likely a mistake.
+    const q = { symbol: symbol === undefined ? undefined : needSymbol(symbol) };
+    return this.#stream(BASE_PATH + "/stream/orders", q, stateEvent<Order>, true, opts);
   }
 
   /**
-   * Changes to the caller's spot balances from trades, deposits and
-   * withdrawals. Placing or cancelling an order sends no event, though it
-   * moves funds between available and frozen: read balances() for that.
+   * The caller's spot balances. First a snapshot of every asset, then an
+   * update with the asset's whole balance each time it changes, including
+   * when placing or closing an order moves funds in or out of frozen.
    */
-  async streamBalances(opts: StreamOptions = {}): Promise<Stream<BalanceUpdate>> {
-    return this.#stream(BASE_PATH + "/stream/balances", undefined, "balance", true, opts);
+  async streamBalances(opts: StreamOptions = {}): Promise<Stream<StreamEvent<SpotBalance>>> {
+    return this.#stream(BASE_PATH + "/stream/balances", undefined, stateEvent<SpotBalance>, true, opts);
   }
 
   /**
@@ -341,13 +350,13 @@ export class Client {
    * the book, not a change: replace your copy with it. The first event is the
    * book as it is when the stream opens; after that, at most one comes about
    * every 100 ms while the book changes. Asks are lowest first, bids highest
-   * first; sequence is not set.
+   * first. Compare sequence only within one connection.
    *
    * limit is the levels per side: 5, 10, 20, 50, 100 or 500. 0 means 50.
    */
   async streamDepth(symbol: string, limit = 0, opts: StreamOptions = {}): Promise<Stream<OrderBook>> {
     const q = { symbol: needSymbol(symbol), limit: limit ? String(limit) : undefined };
-    return this.#stream(BASE_PATH + "/stream/depth", q, "", false, opts);
+    return this.#stream(BASE_PATH + "/stream/depth", q, bookEvent, false, opts);
   }
 
   // ---- plumbing ----
@@ -402,6 +411,13 @@ export class Client {
     }
   }
 
+  /** Read a {"data": [...]} reply. */
+  async #list<T>(path: string, q?: Query, signed = false): Promise<T[]> {
+    const { data } = await this.#do("GET", path, q, undefined, signed);
+    if (!Array.isArray(data)) throw new SatsioError(`satsio: decode GET ${BASE_PATH + path}: no data list in the reply`);
+    return data;
+  }
+
   /** Read a {"data": [...], "pagination": {...}} reply. Every route reports a 1-based page. */
   async #page<T>(path: string, q: Query): Promise<Page<T>> {
     const v = await this.#do("GET", path, q, undefined, true);
@@ -409,7 +425,7 @@ export class Client {
     return { items: v.data ?? [], page: p.page ?? 0, limit: p.limit ?? 0, total_count: p.total_count ?? 0, total_pages: p.total_pages ?? 0 };
   }
 
-  async #stream<T>(path: string, q: Query | undefined, key: string, signed: boolean, opts: StreamOptions): Promise<Stream<T>> {
+  async #stream<T>(path: string, q: Query | undefined, decode: Decode<T>, signed: boolean, opts: StreamOptions): Promise<Stream<T>> {
     const idleMs = opts.idleTimeoutMs ?? 90_000;
     if (!(Number.isFinite(idleMs) && idleMs >= 0)) throw new SatsioError(`satsio: idleTimeoutMs must be 0 or more, got ${idleMs}`);
     const ac = new AbortController();
@@ -429,45 +445,74 @@ export class Client {
       ac.abort();
       throw htmlError("GET", path, resp);
     }
-    return new Stream<T>(resp.body, ac, key, idleMs);
+    return new Stream<T>(resp.body, ac, decode, idleMs);
   }
 }
+
+/** Turns one event's name and parsed data into what the stream yields; undefined skips an event of an unknown name. */
+type Decode<T> = (event: string, msg: any) => T | undefined;
+
+/** An orders or balances event: the snapshot is {"data": [...]}, an update is one item. */
+function stateEvent<T>(event: string, msg: any): StreamEvent<T> | undefined {
+  if (event === "snapshot") {
+    if (!Array.isArray(msg?.data)) throw new Error("snapshot has no data list");
+    return { event, data: msg.data };
+  }
+  if (event === "update") {
+    if (!msg || typeof msg !== "object") throw new Error("update is not an object");
+    return { event, data: msg };
+  }
+  return undefined;
+}
+
+/** A depth event: always a snapshot, the whole book. */
+function bookEvent(event: string, msg: any): OrderBook | undefined {
+  if (event !== "snapshot") return undefined;
+  if (!msg || typeof msg !== "object") throw new Error("snapshot is not an object");
+  return msg;
+}
+
+/** Longest stream line, in characters. A snapshot is one line with every open order or asset, so it can be long. */
+const MAX_LINE = 16 << 20;
 
 /**
  * Live events (Server-Sent Events). Iterate it once with for await; leaving
  * the loop closes it:
  *
  *     const s = await client.streamOrders("BTC_USDT");
- *     for await (const order of s) { ... }
+ *     for await (const e of s) { ... }
  *
- * The loop ends without an error when the server ends the stream, which it
- * does within 30 s of the key being deleted or changed, and on restarts:
- * reconnect, and read the REST API for anything missed meanwhile. A broken
- * or silent connection throws SatsioError. close() from elsewhere ends the
- * loop without an error.
+ * The loop ends without an error when the server ends the stream. It does so
+ * if this client falls behind, within 30 s of the key being deleted or losing
+ * the read permission, and on restarts. Reconnect: the new stream starts with
+ * a snapshot that replaces what you have. A broken or silent connection
+ * throws SatsioError. close() from elsewhere ends the loop without an error.
  */
 export class Stream<T> implements AsyncIterable<T> {
   #reader: ReadableStreamDefaultReader<Uint8Array>;
   #ac: AbortController;
-  #key: string; // the event's payload field, e.g. "order"; "" if the whole message is the event
+  #decode: Decode<T>;
   #idleMs: number;
   #closed = false;
   #text = new TextDecoder();
 
-  constructor(body: ReadableStream<Uint8Array>, ac: AbortController, key: string, idleMs: number) {
+  constructor(body: ReadableStream<Uint8Array>, ac: AbortController, decode: Decode<T>, idleMs: number) {
     this.#reader = body.getReader();
     this.#ac = ac;
-    this.#key = key;
+    this.#decode = decode;
     this.#idleMs = idleMs;
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<T> {
     let buf = "";
+    let scanned = 0; // how much of buf is known to hold no newline
+    let event = ""; // from the "event:" line, which comes before "data:"
     try {
       for (;;) {
-        const nl = buf.indexOf("\n");
+        const nl = buf.indexOf("\n", scanned);
         if (nl < 0) {
-          if (buf.length > 1 << 20) throw new SatsioError("satsio: stream: line longer than 1 MB");
+          if (buf.length > MAX_LINE) throw new SatsioError("satsio: stream: line longer than 16 MB");
+          scanned = buf.length;
           const chunk = await this.#read();
           if (chunk === undefined) return;
           buf += chunk;
@@ -475,19 +520,17 @@ export class Stream<T> implements AsyncIterable<T> {
         }
         const line = buf.slice(0, nl).replace(/\r$/, "");
         buf = buf.slice(nl + 1);
-        if (!line.startsWith("data: ")) continue; // blank line between events, or a comment
-        let msg: any;
+        scanned = 0;
+        if (line === "") event = ""; // the end of an event
+        else if (line.startsWith("event: ")) event = line.slice(7);
+        if (!line.startsWith("data: ")) continue; // the above, or a comment
+        let v: T | undefined;
         try {
-          msg = parse(line.slice(6));
+          v = this.#decode(event, parse(line.slice(6)));
         } catch (e) {
           throw new SatsioError(`satsio: bad stream event: ${errText(e)}`, { cause: e });
         }
-        if (this.#key) {
-          if (!msg || typeof msg !== "object") throw new SatsioError(`satsio: bad stream event: ${line.slice(6)}`);
-          if (!(this.#key in msg)) continue; // an event of another type
-          msg = msg[this.#key];
-        }
-        yield msg as T;
+        if (v !== undefined) yield v;
       }
     } finally {
       this.close();
@@ -549,6 +592,11 @@ function needSymbol(symbol: string): string {
   return symbol;
 }
 
+function needAsset(asset: string): string {
+  if (!asset) throw new SatsioError("satsio: asset is required, e.g. BTC");
+  return asset;
+}
+
 function needId(id: number): string {
   if (!Number.isSafeInteger(id) || id <= 0) throw new SatsioError("satsio: order ID is required");
   return String(id);
@@ -587,7 +635,7 @@ function pageQuery(page?: number, limit?: number): Query {
 }
 
 function orderQuery(f: OrderFilter): Query {
-  return { symbol: f.symbol, side: f.side, type: f.type, status: f.status, from: unix(f.from), to: unix(f.to), ...pageQuery(f.page, f.limit) };
+  return { symbol: f.symbol, side: f.side, type: f.type, status: f.status, from: rfc3339(f.from), to: rfc3339(f.to), ...pageQuery(f.page, f.limit) };
 }
 
 function walletQuery(f: WalletFilter): Query {
